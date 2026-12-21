@@ -30,6 +30,7 @@ class DailyEvidence:
 
     matches: int = 0
     contradictions: int = 0
+    small_matches: int = 0
     on_matches: int = 0
     off_matches: int = 0
     ratio_sum: float = 0.0
@@ -41,6 +42,7 @@ class DailyEvidence:
         return cls(
             matches=max(0, int(raw.get("matches", 0))),
             contradictions=max(0, int(raw.get("contradictions", 0))),
+            small_matches=max(0, int(raw.get("small_matches", 0))),
             on_matches=max(0, int(raw.get("on_matches", 0))),
             off_matches=max(0, int(raw.get("off_matches", 0))),
             ratio_sum=float(raw.get("ratio_sum", 0.0)),
@@ -52,6 +54,7 @@ class DailyEvidence:
         return {
             "matches": self.matches,
             "contradictions": self.contradictions,
+            "small_matches": self.small_matches,
             "on_matches": self.on_matches,
             "off_matches": self.off_matches,
             "ratio_sum": round(self.ratio_sum, 6),

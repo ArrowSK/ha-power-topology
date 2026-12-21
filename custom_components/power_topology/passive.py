@@ -6,7 +6,8 @@ from datetime import datetime
 
 from .evidence import EvidenceBook
 
-MIN_STEP = 12.0
+MIN_STEP = 2.0
+LARGE_STEP = 12.0
 MIN_HEADROOM = 4.0
 
 
@@ -25,6 +26,11 @@ def observe(
     for child, delta in steps.items():
         if abs(delta) < MIN_STEP:
             continue
+        small = abs(delta) < LARGE_STEP
+        # Ignore small fluctuations on larger, continuously varying loads.
+        if small and max(before[child], after[child]) > 40:
+            continue
+        tolerance = max(0.5, abs(delta) * 0.20) if small else max(3, abs(delta) * 0.15)
         changes += 1
         matches = {}
         for parent, upstream in steps.items():
@@ -37,8 +43,11 @@ def observe(
                 < MIN_HEADROOM
             ):
                 continue
-            if abs(upstream - delta) <= max(3, abs(delta) * 0.15):
+            if abs(upstream - delta) <= tolerance:
                 matches[parent] = upstream / delta
+        if small and sum(abs(step - delta) <= tolerance for step in steps.values()) > 2:
+            # Several identical small changes cannot localise the upstream meter.
+            matches.clear()
         if len(matches) > 3:
             continue
         for rel in book.relations_for_child(child):
@@ -54,7 +63,7 @@ def observe(
                     day=now.date(), observed_at=now.isoformat(), relation=rel
                 )
         for parent, ratio in matches.items():
-            book.record_match(
+            rel = book.record_match(
                 day=now.date(),
                 observed_at=now.isoformat(),
                 direction="on" if delta > 0 else "off",
@@ -66,6 +75,8 @@ def observe(
                 parent_name=names[parent],
                 child_name=names[child],
             )
+            if small:
+                rel.daily[now.date().isoformat()].small_matches += 1
     return changes
 
 
@@ -77,6 +88,11 @@ def suggestions(book: EvidenceBook, entities: dict[str, str]) -> list[dict]:
         if parent not in entities or child not in entities:
             continue
         matches, _, rises, falls, _, _ = rel.totals()
+        small = sum(bucket.small_matches for bucket in rel.daily.values())
+        if matches - small < 6 and (
+            matches < 12 or min(rises, falls) < 4 or rel.support < 0.90
+        ):
+            continue
         reverse = book.get(child, parent)
         if (
             matches < 6
