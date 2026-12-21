@@ -36,3 +36,7 @@ Version 0.2 reads 0.1 relationship data. It also retains diagnostic counters and
 ## Development
 
 Use Python 3.13 and install `pytest` and `homeassistant==2026.2.3` in a virtual environment. Run `python -m pytest -q`. CI also runs hassfest and HACS validation.
+
+## Licence
+
+Power Topology is distributed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only).

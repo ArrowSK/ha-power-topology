@@ -1,6 +1,7 @@
 {
   "domain": "power_topology",
   "name": "Power Topology",
+  "categories": ["helpers", "energy"],
   "codeowners": ["@ArrowSK"],
   "config_flow": true,
   "dependencies": [],
