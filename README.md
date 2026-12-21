@@ -1,67 +1,38 @@
-# Power Topology for Home Assistant
+# Power Topology
 
-Power Topology is a lightweight, read-only Home Assistant custom integration that learns likely electrical nesting relationships between metered devices from normal day-to-day switching.
-
-The initial goal is deliberately narrow: detect cases where one metered device is electrically upstream of another so future energy accounting can avoid double counting. It does **not** change existing Home Assistant energy entities, switch devices, or rewrite automations.
-
-## Design principles
-
-- Event-driven; no fast polling loop.
-- Observes only natural switch transitions.
-- Never deliberately power-cycles devices.
-- Uses physical device power sensors only; template, Powercalc, utility-meter, statistics and other accounting entities are excluded from parent inference.
-- Stores compact daily evidence only, with a hard maximum of 100 calendar days.
-- Raw power samples are not persisted.
-- Relationship storage is capped at 200 candidates.
-- Existing Home Assistant power and energy calculations remain untouched.
-- Relationships are promoted only after repeated supporting evidence and can be weakened by contradictions.
-
-## Current scope — v0.1
-
-The integration discovers devices that have both:
-
-1. a switch entity, and
-2. exactly one eligible physical power sensor on the same Home Assistant device.
-
-When one of those switches naturally changes state, Power Topology records the current power values, waits for the load to settle, then compares the change seen on the switched device with changes seen on other physical meters. Repeated proportional changes become candidate parent/child relationships.
-
-The integration exposes one diagnostic sensor, `sensor.power_topology`, showing its current learning state and the strongest relationships in its attributes.
-
-No deduplication or automatic accounting changes are performed in v0.1.
-
-## Relationship confidence
-
-Relationships progress conservatively:
-
-- **learning** — insufficient evidence
-- **suspected** — at least 3 matches with at least 75% support
-- **strong** — at least 5 matches with at least 85% support
-- **confirmed** — at least 8 matches, at least 90% support, with evidence from both ON and OFF transitions
-
-A confirmed indirect ancestor is marked non-direct when a confirmed intermediate relationship exists.
+Power Topology helps Home Assistant users spot meters that may already include another socket’s consumption. It listens to reported values without operating switches or changing the Energy dashboard.
 
 ## Installation
 
-This repository is structured as a HACS custom integration. While the repository is private, install it manually for development or make it public before adding it as a normal HACS custom repository.
+In HACS, open **Custom repositories**, add `https://github.com/ArrowSK/ha-power-topology` as an **Integration**, download Power Topology and restart Home Assistant. Under **Settings → Devices & services → Add integration**, select **Power Topology**. One instance covers all areas and integrations.
 
-For a manual development install, copy:
+For manual installation, copy `custom_components/power_topology` into the corresponding folder under your Home Assistant configuration directory. Restart and add the integration as above.
 
-```text
-custom_components/power_topology/
-```
+## Reading the results
 
-into your Home Assistant configuration directory under:
+Open `sensor.power_topology` in Developer Tools → States. A parent is a possible upstream meter whose readings include the child. Check wiring before changing accounting. To avoid double counting, use the parent or its children for a total.
 
-```text
-/config/custom_components/power_topology/
-```
+- **waiting** means fewer than two power channels are reporting.
+- **learning** means evidence is still insufficient. An empty list cannot establish independence.
+- **suspected** means a passive pattern or repeated switch evidence warrants investigation.
+- **strong** and **confirmed** describe switch evidence only. Even a confirmed pattern is statistical. Synchronized loads can mimic nesting.
 
-Restart Home Assistant, then go to **Settings → Devices & services → Add integration → Power Topology**.
+The sensor reports eligible channels by integration, missing readings (up to 20 IDs), unpaired switches, switch changes, ignored events and load changes. `relationships` shows up to five promoted switch relationships. `passive_suggestions` shows up to ten possible upstream links. Support is the share of evaluated comparisons that matched, not a probability of physical wiring.
 
-## Safety boundary
+## How it works
 
-Power Topology is an observer. It does not call switch services and does not alter your existing energy setup. Any future feature that changes accounting will be separate, explicit, and opt-in.
+The integration discovers device-backed power sensors in W or kW, regardless of vendor. Known derived platforms such as Powercalc and templates are excluded. Device metadata cannot prove a meter is physical. Energy-only counters without live power cannot be analysed. Discovery runs at setup, after Home Assistant starts and every five minutes.
 
-## Status
+**Switch evidence.** A switch change is evaluated after 22 seconds. The child must move at least 5 W in the expected direction. Concurrent switching, ambiguous matches and missing samples can prevent a decision. A suspected link needs three consecutive matches and at least 75% support. Strong requires five matches and 85%. Confirmed requires eight matches, both directions and 90%. Known intermediate meters can mark an ancestor as indirect.
 
-Early development. The first milestone is a low-overhead topology learner that can run for weeks without affecting normal Home Assistant behavior.
+**Passive evidence.** Once per minute the learner compares cached readings without polling devices. This covers appliances cycling behind always-on sockets and individually reported strip channels. A candidate needs a child change of at least 12 W, a similar signed upstream change and at least 4 W of extra upstream load at both ends. Six matches with at least two rises and two falls, 80% support and no credible reverse relationship are required. Contradictions weaken candidates. Sibling channels on a single device are excluded. Constant loads, slow reporting and changes split across sample boundaries may be missed.
+
+Single-channel devices support switch matching. For multi-channel devices, a ZHA switch can be matched through its exact electrical measurement endpoint. Unmapped channels still participate in passive comparisons. Configuration switches are excluded.
+
+## Persistence and upgrades
+
+Version 0.2 reads 0.1 relationship data. It also retains diagnostic counters and the last observation across restarts. Recent changes are saved after a short delay, so an abrupt power loss may lose pending observations. Each evidence set retains up to 200 relationships over 100 days. Counters are cumulative. Raw sample snapshots stay in memory and restart with a fresh baseline.
+
+## Development
+
+Use Python 3.13 and install `pytest` and `homeassistant==2026.2.3` in a virtual environment. Run `python -m pytest -q`. CI also runs hassfest and HACS validation.
