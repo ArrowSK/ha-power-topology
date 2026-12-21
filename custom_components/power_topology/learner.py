@@ -343,6 +343,9 @@ class PowerTopologyLearner:
         if entry.platform in EXCLUDED_PLATFORMS:
             return False
         attrs = state.attributes if state else {}
+        if entry.platform == "nut" and attrs.get("state_class") != "measurement":
+            # A UPS nominal capacity is a rating, not a live power sample.
+            return False
         kind = (
             attrs.get("device_class")
             or entry.device_class

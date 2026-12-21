@@ -120,3 +120,29 @@ async def restart(tmp_path):
         await replacement.async_start()
         assert replacement.snapshot() == before
         await replacement.async_stop()
+
+
+def test_low_power_needs_repeated_unique_evidence():
+    ids = {x: f"sensor.{x}" for x in ("parent", "camera", "other")}
+    now = datetime.now(timezone.utc)
+
+    def run(mirror):
+        book = EvidenceBook()
+        old = dict(parent=60, camera=0, other=30)
+        for i in range(12):
+            watts = 4 if i % 2 == 0 else 0
+            new = dict(
+                parent=60 + watts, camera=watts, other=30 + (watts if mirror else 0)
+            )
+            observe(book, old, new, ids, ids, now)
+            book = EvidenceBook.from_dict(book.to_dict())
+            if i < 11:
+                assert not suggestions(book, ids)
+            old = new
+        return suggestions(book, ids)
+
+    assert not run(True)
+    rows = run(False)
+    assert len(rows) == 1
+    assert rows[0]["child_entity_id"] == "sensor.camera"
+    assert rows[0]["parent_entity_id"] == "sensor.parent"
