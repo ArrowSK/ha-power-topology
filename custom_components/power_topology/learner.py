@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections import deque
-from contextlib import suppress
 from datetime import date, datetime, timedelta
 import math
 from typing import Any, Callable
@@ -14,7 +14,11 @@ from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UN
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -33,6 +37,8 @@ from .const import (
     STORAGE_VERSION,
 )
 from .evidence import EvidenceBook, Relationship
+
+from .passive import observe, suggestions
 
 Listener = Callable[[], None]
 
@@ -53,7 +59,13 @@ class PowerTopologyLearner:
         self._state_unsubs: list[Callable[[], None]] = []
         self._interval_unsub: Callable[[], None] | None = None
         self._analysis_tasks: set[asyncio.Task[Any]] = set()
-        self._save_task: asyncio.Task[Any] | None = None
+        self._passive = EvidenceBook()
+        self._previous: dict[str, float] = {}
+        self._last_sample: datetime | None = None
+        self._load_steps = 0
+        self._startup_unsub: Listener | None = None
+        self._sample_unsub: Listener | None = None
+        self._invalidated: set[str] = set()
 
         self._power_entity_by_device: dict[str, str] = {}
         self._switch_device_by_entity: dict[str, str] = {}
@@ -64,27 +76,46 @@ class PowerTopologyLearner:
         self._observed_transitions = 0
         self._ignored_transitions = 0
         self._last_observation: str | None = None
+        self._platforms: dict[str, int] = {}
+        self._unpaired = 0
         self._running = False
 
     async def async_start(self) -> None:
         """Load persisted evidence and begin observing Home Assistant."""
         raw = await self._store.async_load()
+        raw = raw if isinstance(raw, dict) else {}
+        self._passive = EvidenceBook.from_dict(raw.get("passive"))
+        self._passive.prune(dt_util.now().date())
+        for key in ("observed_transitions", "ignored_transitions", "load_steps"):
+            count = raw.get(key)
+            if isinstance(count, int) and count >= 0:
+                setattr(self, "_" + key, count)
+        if isinstance(raw.get("last_observation"), str):
+            self._last_observation = raw["last_observation"]
         self._book = EvidenceBook.from_dict(raw)
         self._book.prune(dt_util.now().date())
 
+        self._running = True
         await self._async_rebuild_registry()
+        self._startup_unsub = async_at_started(self.hass, self._on_started)
+        self._sample_unsub = async_track_time_interval(
+            self.hass, self._sample, timedelta(minutes=1)
+        )
         self._interval_unsub = async_track_time_interval(
             self.hass,
             self._handle_registry_rescan,
             REGISTRY_RESCAN_INTERVAL,
         )
-        self._running = True
         self._notify()
 
     async def async_stop(self) -> None:
         """Stop listeners and safely persist pending evidence."""
         self._running = False
 
+        if self._startup_unsub:
+            self._startup_unsub()
+        if self._sample_unsub:
+            self._sample_unsub()
         if self._interval_unsub is not None:
             self._interval_unsub()
             self._interval_unsub = None
@@ -97,14 +128,51 @@ class PowerTopologyLearner:
             await asyncio.gather(*self._analysis_tasks, return_exceptions=True)
         self._analysis_tasks.clear()
 
-        if self._save_task is not None and not self._save_task.done():
-            self._save_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._save_task
-        self._save_task = None
+        await self._store.async_save(self._dump())
 
-        self._book.prune(dt_util.now().date())
-        await self._store.async_save(self._book.to_dict())
+    def _dump(self) -> dict[str, Any]:
+        return {
+            **self._book.to_dict(),
+            "passive": self._passive.to_dict(),
+            "observed_transitions": self._observed_transitions,
+            "ignored_transitions": self._ignored_transitions,
+            "load_steps": self._load_steps,
+            "last_observation": self._last_observation,
+        }
+
+    async def _on_started(self, hass: HomeAssistant) -> None:
+        await self._async_rebuild_registry()
+
+    @callback
+    def _sample(self, now: datetime) -> None:
+        """Read the event cache only. Never poll devices or bridge gaps."""
+        if not self._running:
+            return
+        current = {
+            key: self._power_values[eid]
+            for key, eid in self._power_entity_by_device.items()
+            if eid in self._power_values
+        }
+        if self._last_sample and 45 <= (now - self._last_sample).total_seconds() <= 90:
+            for key, eid in self._power_entity_by_device.items():
+                if eid in self._invalidated:
+                    self._previous.pop(key, None)
+            steps = observe(
+                self._passive,
+                self._previous,
+                current,
+                self._power_entity_by_device,
+                self._device_names,
+                dt_util.as_local(now),
+            )
+            if steps:
+                self._load_steps += steps
+                self._last_observation = now.isoformat()
+                self._schedule_save()
+                self._notify()
+        self._previous = current
+        self._invalidated.clear()
+        self._last_sample = now
 
     @callback
     def async_add_listener(self, listener: Listener) -> Callable[[], None]:
@@ -121,11 +189,11 @@ class PowerTopologyLearner:
     def snapshot(self) -> dict[str, Any]:
         """Return a compact diagnostic snapshot for the sensor platform."""
         counts = self._book.counts()
-        has_meters = bool(self._power_entity_by_device)
-        has_switches = bool(self._switch_device_by_entity)
-
+        passive = suggestions(self._passive, self._power_entity_by_device)
         status = self._book.overall_status()
-        if not self._running or not has_meters or not has_switches:
+        if passive and status == "learning":
+            status = "suspected"
+        if not self._running or len(self._power_values) < 2:
             status = STATUS_WAITING
 
         return {
@@ -133,7 +201,19 @@ class PowerTopologyLearner:
             "retention_days": RETENTION_DAYS,
             "read_only": True,
             "affects_energy_totals": False,
-            "physical_power_devices": len(self._power_entity_by_device),
+            "physical_power_devices": len(
+                {k.partition(":")[0] for k in self._power_entity_by_device}
+            ),
+            "channels_by_integration": self._platforms,
+            "unpaired_switches": self._unpaired,
+            "missing_channels": sorted(
+                set(self._power_entity_by_device.values()) - self._power_values.keys()
+            )[:20],
+            "power_channels": len(self._power_entity_by_device),
+            "reporting_channels": len(self._power_values),
+            "load_steps": self._load_steps,
+            "passive_candidates": len(self._passive.relationships),
+            "passive_suggestions": passive,
             "metered_switches": len(self._switch_device_by_entity),
             "candidate_relationships": len(self._book.relationships),
             "suspected_relationships": counts["suspected"],
@@ -156,6 +236,10 @@ class PowerTopologyLearner:
 
     async def _async_rebuild_registry(self) -> None:
         """Discover eligible physical power meters and metered switches."""
+        if not self._running:
+            return
+        self._book.prune(dt_util.now().date())
+        self._passive.prune(dt_util.now().date())
         self._clear_state_subscriptions()
 
         entity_registry = er.async_get(self.hass)
@@ -169,38 +253,61 @@ class PowerTopologyLearner:
                 continue
 
             state = self.hass.states.get(entity_id)
-            if state is None:
-                continue
 
             domain = entity_id.split(".", 1)[0]
             if domain == "sensor" and self._is_eligible_power_sensor(entry, state):
                 power_by_device.setdefault(entry.device_id, []).append(entity_id)
-            elif domain == "switch" and state.state in {STATE_ON, STATE_OFF}:
+            elif domain == "switch" and entry.entity_category is None:
                 switch_entries.append((entity_id, entry.device_id))
 
-        # V0.1 is intentionally conservative: devices with multiple eligible
-        # physical power sensors are ambiguous and are excluded until
-        # channel-aware logic is added.
-        self._power_entity_by_device = {
-            device_id: entity_ids[0]
-            for device_id, entity_ids in power_by_device.items()
-            if len(entity_ids) == 1
-        }
-
-        eligible_devices = set(self._power_entity_by_device)
-        self._switch_device_by_entity = {
-            entity_id: device_id
-            for entity_id, device_id in switch_entries
-            if device_id in eligible_devices
-        }
-
+        # Multiple channels are distinct passive meters. A switch on a strip
+        # cannot safely be assigned to any one channel by naming convention.
+        self._power_entity_by_device = {}
         self._device_names = {}
-        for device_id in eligible_devices:
+        for device_id, ids in power_by_device.items():
             device = device_registry.async_get(device_id)
-            if device is None:
-                self._device_names[device_id] = device_id
+            for eid in ids:
+                entry = entity_registry.entities[eid]
+                key = device_id if len(ids) == 1 else f"{device_id}:{entry.id}"
+                self._power_entity_by_device[key] = eid
+                self._device_names[key] = (
+                    (device.name_by_user or device.name)
+                    if device and len(ids) == 1
+                    else None
+                ) or eid
+        self._platforms = dict(
+            Counter(
+                entity_registry.entities[e].platform
+                for e in self._power_entity_by_device.values()
+            )
+        )
+        self._switch_device_by_entity = {}
+        self._unpaired = 0
+        for eid, device_id in switch_entries:
+            if device_id not in power_by_device:
+                continue
+            if device_id in self._power_entity_by_device:
+                self._switch_device_by_entity[eid] = device_id
+                continue
+            # ZHA electrical measurement IDs append cluster 2820 to
+            # the switch IEEE address and endpoint. Never guess by suffix alone.
+            switch = entity_registry.entities[eid]
+            paired = None
+            if switch.platform == "zha":
+                candidates = [
+                    entity_registry.entities[x] for x in power_by_device[device_id]
+                ]
+                exact = [
+                    x
+                    for x in candidates
+                    if x.platform == "zha" and x.unique_id == f"{switch.unique_id}-2820"
+                ]
+                if len(exact) == 1:
+                    paired = f"{device_id}:{exact[0].id}"
+            if paired:
+                self._switch_device_by_entity[eid] = paired
             else:
-                self._device_names[device_id] = device.name_by_user or device.name or device_id
+                self._unpaired += 1
 
         self._power_values = {}
         for entity_id in self._power_entity_by_device.values():
@@ -230,17 +337,27 @@ class PowerTopologyLearner:
 
         self._notify()
 
-    def _is_eligible_power_sensor(self, entry: er.RegistryEntry, state: State) -> bool:
-        """Return whether an entity is a physical device power meter."""
+    def _is_eligible_power_sensor(
+        self, entry: er.RegistryEntry, state: State | None
+    ) -> bool:
         if entry.platform in EXCLUDED_PLATFORMS:
             return False
-        if state.attributes.get("device_class") != "power":
-            return False
-        return self._state_to_watts(state) is not None
+        attrs = state.attributes if state else {}
+        kind = (
+            attrs.get("device_class")
+            or entry.device_class
+            or entry.original_device_class
+        )
+        unit = attrs.get("unit_of_measurement") or entry.unit_of_measurement
+        return kind == "power" and unit in {"W", "kW"}
 
     @staticmethod
     def _state_to_watts(state: State | None) -> float | None:
-        if state is None or state.state in {STATE_UNKNOWN, STATE_UNAVAILABLE}:
+        if (
+            state is None
+            or state.attributes.get("restored")
+            or state.state in {STATE_UNKNOWN, STATE_UNAVAILABLE}
+        ):
             return None
 
         unit = state.attributes.get("unit_of_measurement")
@@ -265,10 +382,14 @@ class PowerTopologyLearner:
             return
 
         value = self._state_to_watts(event.data.get("new_state"))
+        was_reporting = entity_id in self._power_values
         if value is None:
+            self._invalidated.add(entity_id)
             self._power_values.pop(entity_id, None)
         else:
             self._power_values[entity_id] = value
+        if was_reporting != (value is not None):
+            self._notify()
 
     @callback
     def _handle_switch_state(self, event: Event) -> None:
@@ -291,6 +412,7 @@ class PowerTopologyLearner:
             return
 
         self._observed_transitions += 1
+        self._schedule_save()
         transition_time = event.time_fired
         self._switch_transitions.append((transition_time, entity_id))
         self._prune_transition_times(transition_time)
@@ -332,6 +454,7 @@ class PowerTopologyLearner:
 
         if self._is_contaminated(switch_entity_id, transition_time):
             self._ignored_transitions += 1
+            self._schedule_save()
             self._notify()
             return
 
@@ -351,12 +474,16 @@ class PowerTopologyLearner:
         expected_sign = 1.0 if direction == "on" else -1.0
         if child_delta is None or expected_sign * child_delta < MIN_CHILD_DELTA_W:
             self._ignored_transitions += 1
+            self._schedule_save()
             self._notify()
             return
 
         broad_candidates: list[tuple[str, float]] = []
         for parent_device_id, parent_delta in deltas.items():
-            if parent_device_id == child_device_id or parent_delta * child_delta <= 0:
+            if (
+                parent_device_id.partition(":")[0] == child_device_id.partition(":")[0]
+                or parent_delta * child_delta <= 0
+            ):
                 continue
             ratio = parent_delta / child_delta
             if NEW_RELATION_MIN_RATIO <= ratio <= NEW_RELATION_MAX_RATIO:
@@ -364,6 +491,7 @@ class PowerTopologyLearner:
 
         if len(broad_candidates) > MAX_MATCHING_PARENTS_PER_EVENT:
             self._ignored_transitions += 1
+            self._schedule_save()
             self._notify()
             return
 
@@ -372,6 +500,7 @@ class PowerTopologyLearner:
         child_entity_id = self._power_entity_by_device.get(child_device_id)
         if child_entity_id is None:
             self._ignored_transitions += 1
+            self._schedule_save()
             self._notify()
             return
 
@@ -415,6 +544,14 @@ class PowerTopologyLearner:
             changed = True
 
         for parent_device_id, ratio in broad_candidates:
+            if (
+                min(
+                    before[parent_device_id] - before[child_device_id],
+                    after[parent_device_id] - after[child_device_id],
+                )
+                < -3
+            ):
+                continue
             if parent_device_id in existing:
                 continue
             self._record_match(
@@ -432,7 +569,7 @@ class PowerTopologyLearner:
         self._last_observation = observed_at
         if changed:
             self._book.prune(dt_util.now().date())
-            self._schedule_save()
+        self._schedule_save()
         self._notify()
 
     def _record_match(
@@ -447,7 +584,9 @@ class PowerTopologyLearner:
         child_entity_id: str,
         parent_device_id: str | None = None,
     ) -> None:
-        actual_parent_id = relation.parent_device_id if relation is not None else parent_device_id
+        actual_parent_id = (
+            relation.parent_device_id if relation is not None else parent_device_id
+        )
         if actual_parent_id is None:
             return
 
@@ -468,28 +607,23 @@ class PowerTopologyLearner:
             child_name=self._device_names.get(child_device_id, child_device_id),
         )
 
-    def _is_contaminated(self, switch_entity_id: str, transition_time: datetime) -> bool:
+    def _is_contaminated(
+        self, switch_entity_id: str, transition_time: datetime
+    ) -> bool:
         for observed_time, entity_id in self._switch_transitions:
             if entity_id == switch_entity_id and observed_time == transition_time:
                 continue
             if (
-                entity_id != switch_entity_id
-                and abs((observed_time - transition_time).total_seconds())
-                <= CONTAMINATION_WINDOW_SECONDS
+                -CONTAMINATION_WINDOW_SECONDS
+                <= (observed_time - transition_time).total_seconds()
+                <= SETTLE_SECONDS
             ):
                 return True
         return False
 
     @callback
     def _schedule_save(self) -> None:
-        if self._save_task is not None and not self._save_task.done():
-            return
-        self._save_task = self.hass.async_create_task(self._async_delayed_save())
-
-    async def _async_delayed_save(self) -> None:
-        await asyncio.sleep(30)
-        self._book.prune(dt_util.now().date())
-        await self._store.async_save(self._book.to_dict())
+        self._store.async_delay_save(self._dump, 10)
 
     def _clear_state_subscriptions(self) -> None:
         for unsubscribe in self._state_unsubs:

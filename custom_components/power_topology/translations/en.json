@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Set up Power Topology",
-        "description": "Power Topology observes normal metered-switch changes and learns likely electrical nesting relationships. It is read-only: it will not switch devices or change your existing energy calculations."
+        "description": "Power Topology observes normal load and switch changes and learns likely electrical nesting relationships. It is read-only: it will not switch devices or change your existing energy calculations."
       }
     },
     "abort": {
